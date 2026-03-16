@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+import sys
+import rospy
+import moveit_commander
+import geometry_msgs.msg
+from copy import deepcopy
+from tf.transformations import quaternion_from_euler
+from enum import Enum, auto
+
+# ==========================================
+# 1. GAME LOGIC ENGINE
+# ==========================================
+class GamePhase(Enum):
+    WAIT_FIRST_PICK = auto()
+    WAIT_SECOND_PICK = auto()
+    WAIT_PAIR_REVEAL = auto()
+    RESOLVE = auto()
+    GAME_OVER = auto()
+
+class MemoramaLogic:
+    def __init__(self, rows=2, cols=4):
+        self.rows, self.cols = rows, cols
+        self.phase = GamePhase.WAIT_FIRST_PICK
+        self.current_player = 0
+        self.scores = [0, 0]
+        self.solved = set()
+        self.first_choice = None
+        self.second_choice = None
+
+    def handle_pick(self, r, c):
+        cell = (r, c)
+        if self.phase != GamePhase.WAIT_FIRST_PICK and self.phase != GamePhase.WAIT_SECOND_PICK:
+            return None
+        if cell in self.solved or cell == self.first_choice:
+            return None
+        
+        if self.phase == GamePhase.WAIT_FIRST_PICK:
+            self.first_choice = cell
+            self.phase = GamePhase.WAIT_SECOND_PICK
+            return "FIRST_PICK_OK"
+        else:
+            self.second_choice = cell
+            self.phase = GamePhase.WAIT_PAIR_REVEAL
+            return "REVEAL_PAIR"
+
+    def resolve_turn(self, id1, id2):
+        if id1 == id2:
+            self.solved.add(self.first_choice)
+            self.solved.add(self.second_choice)
+            self.scores[self.current_player] += 1
+            match = True
+        else:
+            self.current_player = (self.current_player + 1) % 2
+            match = False
+        
+        self.first_choice = None
+        self.second_choice = None
+        self.phase = GamePhase.GAME_OVER if len(self.solved) == 8 else GamePhase.WAIT_FIRST_PICK
+        return match
+
+# ==========================================
+# 2. ROBOT CONTROLLER 
+# ==========================================
+class KinovaMemorama:
+    def __init__(self):
+        moveit_commander.roscpp_initialize(sys.argv)
+        rospy.init_node('kinova_memorama_integrated', anonymous=True)
+
+        self.left_arm = moveit_commander.MoveGroupCommander("left_arm")
+        self.right_arm = moveit_commander.MoveGroupCommander("right_arm")
+        self.logic = MemoramaLogic()
+
+        # Calibration Data (Placeholders)
+        # Grid organized as: (0,0) (0,1) (0,2) (0,3) / (1,0) (1,1) (1,2) (1,3)
+        self.coordinates = {
+            (0,0): {"x": 0.45, "y": 0.25, "z": 0.08}, (0,1): {"x": 0.45, "y": 0.15, "z": 0.08},
+            (0,2): {"x": 0.45, "y": -0.15, "z": 0.08}, (0,3): {"x": 0.45, "y": -0.25, "z": 0.08},
+            (1,0): {"x": 0.55, "y": 0.25, "z": 0.08}, (1,1): {"x": 0.55, "y": 0.15, "z": 0.08},
+            (1,2): {"x": 0.55, "y": -0.15, "z": 0.08}, (1,3): {"x": 0.55, "y": -0.25, "z": 0.08}
+        }
+        self.z_hover = 0.5
+        self.discard_l = {"x": 0.2, "y": 0.5, "z": 0.15} # Still gotta decide what the discard place will be
+        self.discard_r = {"x": 0.2, "y": -0.5, "z": 0.15}
+
+    def create_pose(self, x, y, z, p=3.14):
+        pose = geometry_msgs.msg.Pose()
+        pose.position.x, pose.position.y, pose.position.z = x, y, z
+        q = quaternion_from_euler(0, p, 0)
+        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = q
+        return pose
+
+    def physical_pick(self, arm, cell, arm_name):
+        """
+        Safely picks a box by moving in a 'Gate' trajectory: 
+        Hover -> Descend -> Grip -> Lift.
+        """
+        coord = self.coordinates[cell]
+        rospy.loginfo(f"{arm_name} approaching cell {cell}")
+
+        # 1. Move to Hover Position (Safe Z)
+        hover_pose = self.create_pose(coord['x'], coord['y'], self.z_hover)
+        arm.set_pose_target(hover_pose)
+        if not arm.go(wait=True):
+            rospy.logerr(f"{arm_name} failed to reach hover position. Possible collision!")
+            return False
+
+        # 2. Descend to Grasp Position
+        grasp_pose = self.create_pose(coord['x'], coord['y'], coord['z'])
+        arm.set_pose_target(grasp_pose)
+        arm.go(wait=True)
+
+        # --- GRIPPER ACTION ---
+        rospy.loginfo(f"{arm_name} closing gripper on handle...")
+        # self.close_gripper(arm_name) 
+        rospy.sleep(1.0) 
+
+        # 3. Lift back to Hover Position
+        arm.set_pose_target(hover_pose)
+        arm.go(wait=True)
+        return True
+
+    def run_turn(self, r1, c1, r2, c2):
+        """
+        Main turn logic with explicit sequential safety to prevent crashes.
+        """
+        # 1. Assign arms based on Y-coordinate to keep them on their own sides
+        cells = sorted([(r1, c1), (r2, c2)], key=lambda x: x[1], reverse=True)
+        left_cell, right_cell = cells[0], cells[1]
+
+        rospy.loginfo("--- Phase 1: Sequential Picking ---")
+        
+        # Pick with Left Arm first, then Right Arm. 
+        # This ensures one arm is stationary while the other moves.
+        if not self.physical_pick(self.left_arm, left_cell, "Left_Arm"):
+            return
+        
+        if not self.physical_pick(self.right_arm, right_cell, "Right_Arm"):
+            return
+
+        rospy.loginfo("--- Phase 2: Inspection ---")
+        
+        # Move to Inspection sequentially to avoid hitting each other in the center
+        self.left_arm.set_pose_target(self.create_pose(self.inspect_l['x'], self.inspect_l['y'], self.inspect_l['z'], p=1.57))
+        self.left_arm.go(wait=True)
+        
+        self.right_arm.set_pose_target(self.create_pose(self.inspect_r['x'], self.inspect_r['y'], self.inspect_r['z'], p=1.57))
+        self.right_arm.go(wait=True)
+
+        # Rotate wrists for cross-scanning
+        l_joints = self.left_arm.get_current_joint_values()
+        r_joints = self.right_arm.get_current_joint_values()
+        l_joints[6] += 1.57 
+        r_joints[6] -= 1.57 
+        self.left_arm.go(l_joints, wait=True)
+        self.right_arm.go(r_joints, wait=True)
+
+        # --- Vision Result ---
+        id1, id2 = "SymbolA", "SymbolA" # Placeholder
+        is_match = self.logic.resolve_turn(id1, id2)
+
+        if is_match:
+            rospy.loginfo("MATCH! Discarding.")
+            # Move Left then Right to discard pile
+            self.left_arm.set_pose_target(self.create_pose(self.discard_l['x'], self.discard_l['y'], self.discard_l['z']))
+            self.left_arm.go(wait=True)
+            # self.open_gripper("Left")
+            
+            self.right_arm.set_pose_target(self.create_pose(self.discard_r['x'], self.discard_r['y'], self.discard_r['z']))
+            self.right_arm.go(wait=True)
+            # self.open_gripper("Right")
+        else:
+            rospy.loginfo("MISMATCH. Returning boxes.")
+            self.physical_return(self.left_arm, left_cell, "Left_Arm")
+            self.physical_return(self.right_arm, right_cell, "Right_Arm")
+            
+    def physical_return(self, arm, cell):
+        coord = self.coordinates[cell]
+        arm.set_pose_target(self.create_pose(coord['x'], coord['y'], coord['z']))
+        arm.go(wait=True)
+        rospy.loginfo("Release box") # Add gripper call here
+        arm.set_pose_target(self.create_pose(coord['x'], coord['y'], self.z_hover))
+        arm.go(wait=True)
+
+    def start_game(self):
+        while self.logic.phase != GamePhase.GAME_OVER:
+            print(f"Current Player: {self.logic.current_player}")
+            print("Enter First Pick (row col):")
+            r1, c1 = map(int, input().split())
+            if self.logic.handle_pick(r1, c1) == "FIRST_PICK_OK":
+                print("Enter Second Pick (row col):")
+                r2, c2 = map(int, input().split())
+                if self.logic.handle_pick(r2, c2) == "REVEAL_PAIR":
+                    self.run_turn(r1, c1, r2, c2)
+
+if __name__ == '__main__':
+    game = KinovaMemorama()
+    game.start_game()
