@@ -1,197 +1,652 @@
 #!/usr/bin/env python3
 import sys
+import random
 import rospy
 import moveit_commander
 import geometry_msgs.msg
-from copy import deepcopy
-from tf.transformations import quaternion_from_euler
 from enum import Enum, auto
+from tf.transformations import quaternion_from_euler
 
-# ==========================================
-# 1. GAME LOGIC ENGINE
-# ==========================================
+# ─────────────────────────────────────────────────────────────────────────────
+# 0.  CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
+ROWS = 2
+COLS = 4
+TOTAL_CELLS = ROWS * COLS          # 8
+TOTAL_PAIRS = TOTAL_CELLS // 2     # 4
+
+PLAYER_ROBOT = 0
+PLAYER_HUMAN = 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1.  GAME LOGIC ENGINE
+# ─────────────────────────────────────────────────────────────────────────────
 class GamePhase(Enum):
-    WAIT_FIRST_PICK = auto()
+    WAIT_FIRST_PICK  = auto()
     WAIT_SECOND_PICK = auto()
     WAIT_PAIR_REVEAL = auto()
     RESOLVE = auto()
     GAME_OVER = auto()
 
+
 class MemoramaLogic:
-    def __init__(self, rows=2, cols=4):
-        self.rows, self.cols = rows, cols
+    """
+    Pure game-state machine — no I/O, no ROS dependencies.
+    Tracks turns, scores, solved cells, and phase transitions.
+    """
+
+    def __init__(self, rows: int = ROWS, cols: int = COLS):
+        self.rows = rows
+        self.cols = cols
         self.phase = GamePhase.WAIT_FIRST_PICK
-        self.current_player = 0
-        self.scores = [0, 0]
-        self.solved = set()
+        self.current_player = PLAYER_ROBOT
+        self.scores = {PLAYER_ROBOT: 0, PLAYER_HUMAN: 0}
+        self.solved : set = set()
         self.first_choice = None
         self.second_choice = None
 
-    def handle_pick(self, r, c):
+    # ------------------------------------------------------------------ picks
+    def handle_pick(self, r: int, c: int):
+        """
+        Register a pick attempt.
+        Returns: "FIRST_PICK_OK" | "REVEAL_PAIR" | None (invalid)
+        """
         cell = (r, c)
-        if self.phase != GamePhase.WAIT_FIRST_PICK and self.phase != GamePhase.WAIT_SECOND_PICK:
+
+        if self.phase not in (GamePhase.WAIT_FIRST_PICK,
+                               GamePhase.WAIT_SECOND_PICK):
             return None
+
         if cell in self.solved or cell == self.first_choice:
             return None
-        
+
         if self.phase == GamePhase.WAIT_FIRST_PICK:
             self.first_choice = cell
-            self.phase = GamePhase.WAIT_SECOND_PICK
+            self.phase        = GamePhase.WAIT_SECOND_PICK
             return "FIRST_PICK_OK"
-        else:
-            self.second_choice = cell
-            self.phase = GamePhase.WAIT_PAIR_REVEAL
-            return "REVEAL_PAIR"
 
-    def resolve_turn(self, id1, id2):
-        if id1 == id2:
+        # WAIT_SECOND_PICK
+        self.second_choice = cell
+        self.phase         = GamePhase.WAIT_PAIR_REVEAL
+        return "REVEAL_PAIR"
+
+    # --------------------------------------------------------------- resolve
+    def resolve_turn(self, id1: str, id2: str) -> bool:
+        """
+        Compare two revealed card IDs and update game state.
+        Returns True on a match, False otherwise.
+        """
+        match = (id1 == id2)
+
+        if match:
             self.solved.add(self.first_choice)
             self.solved.add(self.second_choice)
             self.scores[self.current_player] += 1
-            match = True
+            # Matching player keeps their turn
         else:
             self.current_player = (self.current_player + 1) % 2
-            match = False
-        
-        self.first_choice = None
+
+        self.first_choice  = None
         self.second_choice = None
-        self.phase = GamePhase.GAME_OVER if len(self.solved) == 8 else GamePhase.WAIT_FIRST_PICK
+
+        total_pairs = (self.rows * self.cols) // 2
+        self.phase  = (GamePhase.GAME_OVER
+                       if len(self.solved) // 2 == total_pairs
+                       else GamePhase.WAIT_FIRST_PICK)
         return match
 
-# ==========================================
-# 2. ROBOT CONTROLLER 
-# ==========================================
-class KinovaMemorama:
+    # ---------------------------------------------------------------- helpers
+    def available_cells(self) -> list:
+        all_cells = [(r, c) for r in range(self.rows) for c in range(self.cols)]
+        return [cell for cell in all_cells if cell not in self.solved]
+
+    def winner(self) -> str:
+        rs, hs = self.scores[PLAYER_ROBOT], self.scores[PLAYER_HUMAN]
+        if rs > hs:
+            return "Robot wins!"
+        if hs > rs:
+            return "Human wins!"
+        return "It's a tie!"
+
+    def print_status(self):
+        print(f"\n{'─'*40}")
+        print(f"  Player turn : {'ROBOT' if self.current_player == PLAYER_ROBOT else 'HUMAN'}")
+        print(f"  Score       : Robot {self.scores[PLAYER_ROBOT]} - Human {self.scores[PLAYER_HUMAN]}")
+        print(f"  Solved pairs: {len(self.solved)//2} / {(self.rows*self.cols)//2}")
+        print(f"{'─'*40}\n")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2.  ROBOT MEMORY & STRATEGY
+# ─────────────────────────────────────────────────────────────────────────────
+class RobotMemory:
+    """
+    Stores every card identity the robot has observed — either during its own
+    turns or while watching the human play. Uses this knowledge to prefer
+    known matching pairs when choosing which cells to pick.
+    """
+
     def __init__(self):
-        moveit_commander.roscpp_initialize(sys.argv)
-        rospy.init_node('kinova_memorama_integrated', anonymous=True)
+        # (row, col) -> card_id string
+        self._known: dict = {}
 
-        self.left_arm = moveit_commander.MoveGroupCommander("left_arm")
-        self.right_arm = moveit_commander.MoveGroupCommander("right_arm")
-        self.logic = MemoramaLogic()
+    def record(self, cell: tuple, card_id: str):
+        self._known[cell] = card_id
+        rospy.loginfo(f"[Memory] Recorded cell {cell} → '{card_id}'")
 
-        # Calibration Data (Placeholders)
-        # Grid organized as: (0,0) (0,1) (0,2) (0,3) / (1,0) (1,1) (1,2) (1,3)
-        self.coordinates = {
-            (0,0): {"x": 0.45, "y": 0.25, "z": 0.08}, (0,1): {"x": 0.45, "y": 0.15, "z": 0.08},
-            (0,2): {"x": 0.45, "y": -0.15, "z": 0.08}, (0,3): {"x": 0.45, "y": -0.25, "z": 0.08},
-            (1,0): {"x": 0.55, "y": 0.25, "z": 0.08}, (1,1): {"x": 0.55, "y": 0.15, "z": 0.08},
-            (1,2): {"x": 0.55, "y": -0.15, "z": 0.08}, (1,3): {"x": 0.55, "y": -0.25, "z": 0.08}
+    def forget(self, cell: tuple):
+        self._known.pop(cell, None)
+
+    def forget_solved(self, solved_set: set):
+        """Remove all solved cells from memory — they're no longer in play."""
+        for cell in solved_set:
+            self.forget(cell)
+
+    def known_pair(self, available: list):
+        """
+        If the robot knows a matching pair that is still available on the board,
+        return (cell_a, cell_b). Otherwise return None.
+        """
+        id_to_cells: dict = {}
+        for cell, cid in self._known.items():
+            if cell in available:
+                id_to_cells.setdefault(cid, []).append(cell)
+
+        for cid, cells in id_to_cells.items():
+            if len(cells) >= 2:
+                rospy.loginfo(f"[Memory] Known pair for id='{cid}': {cells[:2]}")
+                return tuple(cells[:2])
+        return None
+
+    def best_second_pick(self, first_cell: tuple, first_id: str,
+                          available: list):
+        """
+        After revealing first_cell with first_id, check if the robot already
+        knows where the matching second card is.
+        """
+        for cell, cid in self._known.items():
+            if cell != first_cell and cid == first_id and cell in available:
+                rospy.loginfo(f"[Memory] Known match for second pick: {cell}")
+                return cell
+        return None
+
+    def choose_cells(self, available: list):
+        """
+        Full robot strategy (three tiers):
+          1. Complete known pair     → use it immediately.
+          2. One known card with a   → pick it first, then its known match.
+             known match
+          3. Pure random exploration → prefer unseen cards first.
+        Returns (cell1, cell2).
+        """
+        # Tier 1 — complete known pair
+        pair = self.known_pair(available)
+        if pair:
+            return pair
+
+        # Tier 2 — pick an unseen cell first, then try to find its match
+        unknown = [c for c in available if c not in self._known]
+        pool1   = unknown if unknown else list(available)
+        cell1   = random.choice(pool1)
+        known_id = self._known.get(cell1)
+
+        if known_id:
+            remaining = [c for c in available if c != cell1]
+            cell2 = self.best_second_pick(cell1, known_id, remaining)
+            if cell2:
+                return cell1, cell2
+
+        # Tier 3 — fully random
+        remaining = [c for c in available if c != cell1]
+        cell2 = random.choice(remaining)
+        return cell1, cell2
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3.  VISION MODULE  (stub — replace with real camera pipeline)
+# ─────────────────────────────────────────────────────────────────────────────
+class CardVision:
+    """
+    Wraps card identification logic.
+    In the final system, subscribe to a camera topic and run inference here.
+    The stub uses a pre-assigned hidden layout so the game is self-consistent.
+
+    TODO — replace identify_card() body with:
+      1. Trigger camera capture / subscribe to image topic.
+      2. Run classifier (e.g. YOLO, template matching, CNN).
+      3. Return recognised symbol/label string.
+    """
+
+    def __init__(self, rows: int = ROWS, cols: int = COLS):
+        # Build a shuffled hidden card layout for the stub
+        ids = [str(i) for i in range(1, (rows * cols) // 2 + 1)] * 2
+        random.shuffle(ids)
+        self._layout: dict = {}
+        idx = 0
+        for r in range(rows):
+            for c in range(cols):
+                self._layout[(r, c)] = ids[idx]
+                idx += 1
+        rospy.loginfo(f"[Vision] Hidden layout (stub): {self._layout}")
+
+    def identify_card(self, cell: tuple) -> str:
+        card_id = self._layout[cell]
+        rospy.loginfo(f"[Vision] Cell {cell} → card id '{card_id}' (stub)")
+        return card_id
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4.  GRIPPER CONTROLLER
+# ─────────────────────────────────────────────────────────────────────────────
+class GripperController:
+    """
+    Sends open/close commands to the Kinova finger joints via MoveIt.
+    Adjust joint names and values to match your URDF / driver version.
+
+    TODO — swap the rospy.sleep stub for real gripper action server calls,
+    e.g. via kortex_driver's GripperCommand action or Robotiq 2F action.
+    """
+
+    OPEN_VALUE  = 0.0   # radians — fully open
+    CLOSE_VALUE = 0.8   # radians — gripping a box handle
+
+    def __init__(self, left_group: moveit_commander.MoveGroupCommander,
+                        right_group: moveit_commander.MoveGroupCommander):
+        self._groups = {
+            "Left" : left_group,
+            "Right": right_group,
         }
-        self.z_hover = 0.5
-        self.discard_l = {"x": 0.2, "y": 0.5, "z": 0.15} # Still gotta decide what the discard place will be
-        self.discard_r = {"x": 0.2, "y": -0.5, "z": 0.15}
 
-    def create_pose(self, x, y, z, p=3.14):
+    def _set(self, arm_name: str, value: float):
+        action = "CLOSE" if value > 0 else "OPEN"
+        rospy.loginfo(f"[Gripper] {arm_name} → {action}")
+        # ── Real call goes here ──────────────────────────────────────────────
+        # group = self._groups[arm_name]
+        # group.set_joint_value_target({"finger_joint": value})
+        # group.go(wait=True)
+        # group.stop()
+        # ─────────────────────────────────────────────────────────────────────
+        rospy.sleep(0.5)   # Stub delay
+
+    def open(self, arm_name: str):
+        self._set(arm_name, self.OPEN_VALUE)
+
+    def close(self, arm_name: str):
+        self._set(arm_name, self.CLOSE_VALUE)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5.  ROBOT CONTROLLER
+# ─────────────────────────────────────────────────────────────────────────────
+class KinovaController:
+    """
+    Handles all MoveIt motion: pick, inspect, discard, return.
+    Contains NO game logic.
+    """
+
+    def __init__(self):
+        self.left_arm  = moveit_commander.MoveGroupCommander("left_arm")
+        self.right_arm = moveit_commander.MoveGroupCommander("right_arm")
+        self.gripper   = GripperController(self.left_arm, self.right_arm)
+
+        # ── Cartesian poses ──────────────────────────────────────────────────
+        # Grid: row 0 = near side, row 1 = far side
+        #       col 0,1 = left side (high Y), col 2,3 = right side (low Y)
+        # Z = top-of-box surface when cover rests on table.
+        # !! Replace every value below with RViz-recorded coordinates !!
+        self.box_poses: dict = {
+            (0, 0): {"x": 0.45, "y":  0.25, "z": 0.08},
+            (0, 1): {"x": 0.45, "y":  0.15, "z": 0.08},
+            (0, 2): {"x": 0.45, "y": -0.15, "z": 0.08},
+            (0, 3): {"x": 0.45, "y": -0.25, "z": 0.08},
+            (1, 0): {"x": 0.55, "y":  0.25, "z": 0.08},
+            (1, 1): {"x": 0.55, "y":  0.15, "z": 0.08},
+            (1, 2): {"x": 0.55, "y": -0.15, "z": 0.08},
+            (1, 3): {"x": 0.55, "y": -0.25, "z": 0.08},
+        }
+
+        self.z_hover = 0.30   # Safe transit height above table (metres)
+
+        # Pose where each arm holds a cover up for the camera to see
+        self.inspect_l: dict = {"x": 0.35, "y":  0.40, "z": 0.35}
+        self.inspect_r: dict = {"x": 0.35, "y": -0.40, "z": 0.35}
+
+        # Permanent discard piles (one per arm side)
+        self.discard_l: dict = {"x": 0.20, "y":  0.55, "z": 0.15}
+        self.discard_r: dict = {"x": 0.20, "y": -0.55, "z": 0.15}
+
+        # Safe home joint configurations (arms tucked, no collision risk)
+        # !! Replace with actual measured safe joint values !!
+        self.home_joints_l: list = [0.0, 0.26, 3.14, -2.27, 0.0,  0.96,  1.57]
+        self.home_joints_r: list = [0.0, 0.26, 3.14, -2.27, 0.0,  0.96, -1.57]
+
+        rospy.on_shutdown(self._safe_shutdown)
+
+    # ──────────────────────────────────── low-level helpers ──────────────────
+
+    def _make_pose(self, x: float, y: float, z: float,
+                   roll: float = 0.0, pitch: float = 3.14159,
+                   yaw: float = 0.0) -> geometry_msgs.msg.Pose:
         pose = geometry_msgs.msg.Pose()
-        pose.position.x, pose.position.y, pose.position.z = x, y, z
-        q = quaternion_from_euler(0, p, 0)
-        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = q
+        pose.position.x = x
+        pose.position.y = y
+        pose.position.z = z
+        q = quaternion_from_euler(roll, pitch, yaw)
+        pose.orientation.x = q[0]
+        pose.orientation.y = q[1]
+        pose.orientation.z = q[2]
+        pose.orientation.w = q[3]
         return pose
 
-    def physical_pick(self, arm, cell, arm_name):
-        """
-        Safely picks a box by moving in a 'Gate' trajectory: 
-        Hover -> Descend -> Grip -> Lift.
-        """
-        coord = self.coordinates[cell]
-        rospy.loginfo(f"{arm_name} approaching cell {cell}")
+    def _move_arm(self, arm: moveit_commander.MoveGroupCommander,
+                  pose: geometry_msgs.msg.Pose,
+                  arm_name: str = "") -> bool:
+        arm.set_pose_target(pose)
+        success = arm.go(wait=True)
+        arm.stop()
+        arm.clear_pose_targets()
+        if not success:
+            rospy.logerr(f"[Motion] {arm_name} failed to reach target pose!")
+        return success
 
-        # 1. Move to Hover Position (Safe Z)
-        hover_pose = self.create_pose(coord['x'], coord['y'], self.z_hover)
-        arm.set_pose_target(hover_pose)
-        if not arm.go(wait=True):
-            rospy.logerr(f"{arm_name} failed to reach hover position. Possible collision!")
+    def _move_arm_joints(self, arm: moveit_commander.MoveGroupCommander,
+                          joints: list, arm_name: str = "") -> bool:
+        arm.set_joint_value_target(joints)
+        success = arm.go(wait=True)
+        arm.stop()
+        arm.clear_pose_targets()
+        if not success:
+            rospy.logerr(f"[Motion] {arm_name} failed joint-space move!")
+        return success
+
+    def _resolve_arm(self, cell: tuple):
+        """Return (arm_object, arm_name_str) based on column assignment."""
+        _, c = cell
+        if c <= 1:
+            return self.left_arm, "Left"
+        return self.right_arm, "Right"
+
+    # ──────────────────────────────────── high-level motions ─────────────────
+
+    def go_home(self, arm_name: str = "both"):
+        """Send one or both arms to their safe home configuration."""
+        if arm_name in ("Left", "both"):
+            rospy.loginfo("[Motion] Left arm → home")
+            self._move_arm_joints(self.left_arm, self.home_joints_l, "Left")
+        if arm_name in ("Right", "both"):
+            rospy.loginfo("[Motion] Right arm → home")
+            self._move_arm_joints(self.right_arm, self.home_joints_r, "Right")
+
+    def pick_cover(self, cell: tuple) -> bool:
+        """
+        Gate trajectory: hover → descend → grip → lift.
+        Returns True on success, False on any motion failure.
+        """
+        arm, arm_name = self._resolve_arm(cell)
+        coord = self.box_poses[cell]
+        rospy.loginfo(f"[Motion] {arm_name} picking cover at {cell}")
+
+        hover_pose = self._make_pose(coord['x'], coord['y'], self.z_hover)
+        grasp_pose = self._make_pose(coord['x'], coord['y'], coord['z'])
+
+        # 1. Move to hover
+        if not self._move_arm(arm, hover_pose, arm_name):
+            return False
+        # 2. Descend
+        if not self._move_arm(arm, grasp_pose, arm_name):
+            return False
+        # 3. Grip
+        self.gripper.close(arm_name)
+        # 4. Lift
+        if not self._move_arm(arm, hover_pose, arm_name):
             return False
 
-        # 2. Descend to Grasp Position
-        grasp_pose = self.create_pose(coord['x'], coord['y'], coord['z'])
-        arm.set_pose_target(grasp_pose)
-        arm.go(wait=True)
-
-        # --- GRIPPER ACTION ---
-        rospy.loginfo(f"{arm_name} closing gripper on handle...")
-        # self.close_gripper(arm_name) 
-        rospy.sleep(1.0) 
-
-        # 3. Lift back to Hover Position
-        arm.set_pose_target(hover_pose)
-        arm.go(wait=True)
         return True
 
-    def run_turn(self, r1, c1, r2, c2):
+    def move_to_inspect(self, arm_name: str) -> bool:
+        """Move arm (holding cover) to camera inspection pose."""
+        rospy.loginfo(f"[Motion] {arm_name} → inspect pose")
+        d    = self.inspect_l if arm_name == "Left" else self.inspect_r
+        arm  = self.left_arm  if arm_name == "Left" else self.right_arm
+        # Pitch = π/2 → card faces overhead camera
+        pose = self._make_pose(d['x'], d['y'], d['z'], pitch=1.5708)
+        return self._move_arm(arm, pose, arm_name)
+
+    def rotate_wrist_for_scan(self, arm_name: str, direction: float = 1.0):
         """
-        Main turn logic with explicit sequential safety to prevent crashes.
+        Rotate wrist joint (joint 7) by ±90° so the card symbol faces the
+        camera cleanly.
+          direction =  +1.0 for Left arm
+          direction =  -1.0 for Right arm
         """
-        # 1. Assign arms based on Y-coordinate to keep them on their own sides
-        cells = sorted([(r1, c1), (r2, c2)], key=lambda x: x[1], reverse=True)
-        left_cell, right_cell = cells[0], cells[1]
+        arm    = self.left_arm if arm_name == "Left" else self.right_arm
+        joints = arm.get_current_joint_values()
+        joints[6] += direction * 1.5708
+        self._move_arm_joints(arm, joints, arm_name)
 
-        rospy.loginfo("--- Phase 1: Sequential Picking ---")
-        
-        # Pick with Left Arm first, then Right Arm. 
-        # This ensures one arm is stationary while the other moves.
-        if not self.physical_pick(self.left_arm, left_cell, "Left_Arm"):
+    def place_in_discard(self, arm_name: str) -> bool:
+        """Carry cover to the discard pile and release gripper."""
+        rospy.loginfo(f"[Motion] {arm_name} → discard pile")
+        d    = self.discard_l if arm_name == "Left" else self.discard_r
+        arm  = self.left_arm  if arm_name == "Left" else self.right_arm
+        pose = self._make_pose(d['x'], d['y'], d['z'])
+        if not self._move_arm(arm, pose, arm_name):
+            return False
+        self.gripper.open(arm_name)
+        return True
+
+    def return_cover(self, cell: tuple) -> bool:
+        """
+        Replace cover onto its original cell.
+        Gate trajectory: hover → descend → release → lift.
+        """
+        arm, arm_name = self._resolve_arm(cell)
+        coord = self.box_poses[cell]
+        rospy.loginfo(f"[Motion] {arm_name} returning cover to {cell}")
+
+        hover_pose = self._make_pose(coord['x'], coord['y'], self.z_hover)
+        place_pose = self._make_pose(coord['x'], coord['y'], coord['z'])
+
+        if not self._move_arm(arm, hover_pose, arm_name):
+            return False
+        if not self._move_arm(arm, place_pose, arm_name):
+            return False
+        self.gripper.open(arm_name)
+        if not self._move_arm(arm, hover_pose, arm_name):
+            return False
+
+        return True
+
+    def _safe_shutdown(self):
+        """Called by rospy on node shutdown — return both arms home first."""
+        rospy.logwarn("[Shutdown] Returning arms to home position...")
+        self.go_home("both")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6.  MAIN GAME ORCHESTRATOR
+# ─────────────────────────────────────────────────────────────────────────────
+class MemoramaGame:
+    """
+    Top-level coordinator. Wires together the game logic, robot controller,
+    vision system, and robot memory. Handles both autonomous robot turns and
+    observed human turns.
+    """
+
+    def __init__(self):
+        moveit_commander.roscpp_initialize(sys.argv)
+        rospy.init_node("kinova_memorama", anonymous=True)
+
+        self.logic  = MemoramaLogic(ROWS, COLS)
+        self.robot  = KinovaController()
+        self.vision = CardVision(ROWS, COLS)
+        self.memory = RobotMemory()
+
+    # ─────────────────────────────────────── robot turn ──────────────────────
+
+    def _robot_turn(self):
+        rospy.loginfo("\n========== ROBOT TURN ==========")
+
+        available          = self.logic.available_cells()
+        cell1, cell2       = self.memory.choose_cells(available)
+        arm1_name          = self._arm_name_for(cell1)
+        arm2_name          = self._arm_name_for(cell2)
+
+        rospy.loginfo(f"[Strategy] Robot picks {cell1} ({arm1_name}) "
+                      f"then {cell2} ({arm2_name})")
+
+        # ── Phase 1: Pick both covers sequentially (prevents arm collision) ──
+        if not self.robot.pick_cover(cell1):
+            rospy.logerr("[Robot] Failed to pick first cover. Aborting turn.")
             return
-        
-        if not self.physical_pick(self.right_arm, right_cell, "Right_Arm"):
+
+        if not self.robot.pick_cover(cell2):
+            rospy.logerr("[Robot] Failed to pick second cover. Returning first.")
+            self.robot.return_cover(cell1)
             return
 
-        rospy.loginfo("--- Phase 2: Inspection ---")
-        
-        # Move to Inspection sequentially to avoid hitting each other in the center
-        self.left_arm.set_pose_target(self.create_pose(self.inspect_l['x'], self.inspect_l['y'], self.inspect_l['z'], p=1.57))
-        self.left_arm.go(wait=True)
-        
-        self.right_arm.set_pose_target(self.create_pose(self.inspect_r['x'], self.inspect_r['y'], self.inspect_r['z'], p=1.57))
-        self.right_arm.go(wait=True)
+        # ── Phase 2: Move to inspection poses sequentially ───────────────────
+        self.robot.move_to_inspect(arm1_name)
+        self.robot.rotate_wrist_for_scan(arm1_name,  1.0)
 
-        # Rotate wrists for cross-scanning
-        l_joints = self.left_arm.get_current_joint_values()
-        r_joints = self.right_arm.get_current_joint_values()
-        l_joints[6] += 1.57 
-        r_joints[6] -= 1.57 
-        self.left_arm.go(l_joints, wait=True)
-        self.right_arm.go(r_joints, wait=True)
+        self.robot.move_to_inspect(arm2_name)
+        self.robot.rotate_wrist_for_scan(arm2_name, -1.0)
 
-        # --- Vision Result ---
-        id1, id2 = "SymbolA", "SymbolA" # Placeholder
+        # ── Phase 3: Identify both cards via vision ──────────────────────────
+        id1 = self.vision.identify_card(cell1)
+        id2 = self.vision.identify_card(cell2)
+
+        self.memory.record(cell1, id1)
+        self.memory.record(cell2, id2)
+
+        # ── Phase 4: Register picks with game logic and resolve ──────────────
+        self.logic.handle_pick(cell1[0], cell1[1])
+        self.logic.handle_pick(cell2[0], cell2[1])
+        is_match = self.logic.resolve_turn(id1, id2)
+
+        # ── Phase 5: Physical resolution ─────────────────────────────────────
+        if is_match:
+            rospy.loginfo("[Game] ✓ MATCH — discarding covers.")
+            self.robot.place_in_discard(arm1_name)
+            self.robot.place_in_discard(arm2_name)
+            self.memory.forget_solved(self.logic.solved)
+        else:
+            rospy.loginfo("[Game] ✗ MISMATCH — returning covers.")
+            self.robot.return_cover(cell1)
+            self.robot.return_cover(cell2)
+
+        # Both arms return home before the next turn
+        self.robot.go_home("both")
+
+    # ─────────────────────────────────────── human turn ──────────────────────
+
+    def _human_turn(self):
+        print("\n========== HUMAN TURN ==========")
+        self.logic.print_status()
+
+        # ── First pick ────────────────────────────────────────────────────────
+        cell1  = self._prompt_human_cell("Enter first pick (row col): ")
+        result = self.logic.handle_pick(cell1[0], cell1[1])
+        if result != "FIRST_PICK_OK":
+            print("  Invalid selection — cell already solved or duplicate.")
+            return self._human_turn()   # retry whole turn
+
+        id1 = self._observe_human_reveal(cell1)
+
+        # ── Second pick ───────────────────────────────────────────────────────
+        cell2  = self._prompt_human_cell("Enter second pick (row col): ")
+        result = self.logic.handle_pick(cell2[0], cell2[1])
+        if result != "REVEAL_PAIR":
+            print("  Invalid selection — duplicate or already solved.")
+            # Roll back and retry the entire turn cleanly
+            self.logic.first_choice = None
+            self.logic.phase        = GamePhase.WAIT_FIRST_PICK
+            return self._human_turn()
+
+        id2 = self._observe_human_reveal(cell2)
+
+        # ── Resolve ───────────────────────────────────────────────────────────
         is_match = self.logic.resolve_turn(id1, id2)
 
         if is_match:
-            rospy.loginfo("MATCH! Discarding.")
-            # Move Left then Right to discard pile
-            self.left_arm.set_pose_target(self.create_pose(self.discard_l['x'], self.discard_l['y'], self.discard_l['z']))
-            self.left_arm.go(wait=True)
-            # self.open_gripper("Left")
-            
-            self.right_arm.set_pose_target(self.create_pose(self.discard_r['x'], self.discard_r['y'], self.discard_r['z']))
-            self.right_arm.go(wait=True)
-            # self.open_gripper("Right")
+            print("  ✓ MATCH! Human scores a point.")
+            self.memory.forget_solved(self.logic.solved)
         else:
-            rospy.loginfo("MISMATCH. Returning boxes.")
-            self.physical_return(self.left_arm, left_cell, "Left_Arm")
-            self.physical_return(self.right_arm, right_cell, "Right_Arm")
-            
-    def physical_return(self, arm, cell):
-        coord = self.coordinates[cell]
-        arm.set_pose_target(self.create_pose(coord['x'], coord['y'], coord['z']))
-        arm.go(wait=True)
-        rospy.loginfo("Release box") # Add gripper call here
-        arm.set_pose_target(self.create_pose(coord['x'], coord['y'], self.z_hover))
-        arm.go(wait=True)
+            print("  ✗ Mismatch. Cards covered again.")
 
-    def start_game(self):
+    def _observe_human_reveal(self, cell: tuple) -> str:
+        """
+        Robot passively observes a card the human just revealed.
+        Triggers the vision system and stores the result in memory.
+        In the final system this should be triggered automatically by the
+        camera rather than by program flow, but this structure is equivalent.
+        """
+        card_id = self.vision.identify_card(cell)
+        self.memory.record(cell, card_id)
+        rospy.loginfo(f"[Observe] Robot memorised cell {cell} → '{card_id}'")
+        return card_id
+
+    # ──────────────────────────────────── input helpers ──────────────────────
+
+    def _prompt_human_cell(self, prompt: str) -> tuple:
+        """Prompt the human for a valid (row, col) cell. Loops until valid."""
+        while True:
+            try:
+                raw  = input(prompt).strip().split()
+                r, c = int(raw[0]), int(raw[1])
+                if 0 <= r < ROWS and 0 <= c < COLS:
+                    cell = (r, c)
+                    if cell not in self.logic.solved:
+                        return cell
+                print(f"  Please enter row 0–{ROWS-1} and col 0–{COLS-1} "
+                      f"(cell must not already be solved).")
+            except (ValueError, IndexError):
+                print("  Format: two integers separated by space, e.g.:  0 2")
+
+    def _arm_name_for(self, cell: tuple) -> str:
+        _, c = cell
+        return "Left" if c <= 1 else "Right"
+
+    # ─────────────────────────────────────── main loop ───────────────────────
+
+    def run(self):
+        print("\n╔══════════════════════════════════╗")
+        print("║   KINOVA MEMORAMA — GAME START   ║")
+        print("╚══════════════════════════════════╝\n")
+
+        self.robot.go_home("both")
+
         while self.logic.phase != GamePhase.GAME_OVER:
-            print(f"Current Player: {self.logic.current_player}")
-            print("Enter First Pick (row col):")
-            r1, c1 = map(int, input().split())
-            if self.logic.handle_pick(r1, c1) == "FIRST_PICK_OK":
-                print("Enter Second Pick (row col):")
-                r2, c2 = map(int, input().split())
-                if self.logic.handle_pick(r2, c2) == "REVEAL_PAIR":
-                    self.run_turn(r1, c1, r2, c2)
+            self.logic.print_status()
 
-if __name__ == '__main__':
-    game = KinovaMemorama()
-    game.start_game()
+            if self.logic.current_player == PLAYER_ROBOT:
+                self._robot_turn()
+            else:
+                self._human_turn()
+
+            rospy.sleep(0.5)   # Brief pause between turns
+
+        # ── Game over screen ──────────────────────────────────────────────────
+        rs = self.logic.scores[PLAYER_ROBOT]
+        hs = self.logic.scores[PLAYER_HUMAN]
+        print("\n╔══════════════════════════════════╗")
+        print("║           GAME  OVER             ║")
+        print(f"║  Robot : {rs} pt(s){' '*24}║")
+        print(f"║  Human : {hs} pt(s){' '*24}║")
+        print(f"║  {self.logic.winner():<32}║")
+        print("╚══════════════════════════════════╝\n")
+
+        self.robot.go_home("both")
+        moveit_commander.roscpp_shutdown()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7.  ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    try:
+        game = MemoramaGame()
+        game.run()
+    except rospy.ROSInterruptException:
+        pass
